@@ -1,68 +1,70 @@
 """
-heat_sources.py -- Step 2: how much heat each component puts into the plate.
+heat_sources.py -- Step 2: how much heat each component puts out, and its limit.
 
-Uses the mesh and footprints from board_map.py. Each component's power is spread
-uniformly over its footprint as a heat flux q'' [W/m^2]. The flux uses each node's
-area coverage, so the mesh always adds up to exactly the power you asked for,
-at any grid spacing.
-
-Also holds the temperature limits the results are compared against.
+Uses the mesh and footprints from board_map.py. Values marked ASSUMED are
+engineering estimates.
 """
 import numpy as np
 
-from board_map import BoardMesh, COMPONENTS
+from board_map import BoardMesh, IHS, VRM_STAGES
 
-# Heat loads [W]
-POWER = {
-    "cpu": 120.0,   # Ryzen 7 9800X3D TDP; default socket power (PPT) is 162 W
-    "vrm": 15.0,    # estimate: ~10 % conversion loss at 162 W -> ~18 W
-    "m2": 20.0,     # estimate: Gen5 SSD <= 11.6 W + Gen4 SSD ~6 W + chipset ~7 W, not all reaches the plate
-}
-POWER_RANGE = {"cpu": (120.0, 162.0), "vrm": (10.0, 20.0), "m2": (12.0, 25.0)}
+# Coolant and load step (team's BDF2 notebook)
+U_COOLANT = 35.0      # degC, coolant temperature u_w
+T_ON = 1.0            # s, load-step time
+IDLE_FRACTION = 0.2   # CPU runs at 20 % of its load before T_ON
+P_CPU_LOAD = 120.0    # W, prescribed CPU power at full load, P_dyn + P_iod (before leakage)
 
-# Temperature limits [degC]
-LIMITS = {
-    "cpu": 95.0,    # CPU junction, TjMax
-    "vrm": 125.0,   # power stage, maximum operating junction temperature
-    "m2": 81.0,     # Gen5 SSD controller, thermal throttling starts
-}
+# CPU power: P_ccd = min{P_dyn + P_L exp(beta (u_die - u_ref)), P_th, P_PPT - P_iod}
+P_IOD = 15.0          # W, ASSUMED
+P_DYN_LOAD = P_CPU_LOAD - P_IOD                    # 105 W
+P_DYN_IDLE = IDLE_FRACTION * P_CPU_LOAD - P_IOD    # 9 W, so the idle CPU gets 24 W before leakage
+P_LEAK, BETA, U_REF = 20.0, 0.03, 70.0             # W, 1/K, degC
+T_THROTTLE = 95.0     # degC
+P_PPT = 162.0         # W
 
+# VRM: 12 power stages x 1 W
+N_STAGES = len(VRM_STAGES)
+P_STAGE = 1.0
 
-def footprint_area(name):
-    """Footprint area in m^2."""
-    x0, x1, y0, y1 = COMPONENTS[name]
-    return (x1 - x0) * (y1 - y0) * 1e-6
+# M.2 stack lumped nodes: top drive, lower drive, chipset
+P_M2 = {"d1": 2.0, "d2": 2.0, "c": 7.0}
 
+# Full-load powers by component [W] (CPU before leakage)
+POWER = {"cpu": P_CPU_LOAD, "vrm": N_STAGES * P_STAGE, "m2": sum(P_M2.values())}
 
-def flux_map(mesh, name, power=None):
-    """Heat flux q''(x, y) [W/m^2] of one component, uniform over its footprint."""
-    P = POWER[name] if power is None else power
-    return P / footprint_area(name) * mesh.coverage(name)
-
-
-def total_flux(mesh, powers=None):
-    """Sum of the three flux maps [W/m^2]."""
-    powers = POWER if powers is None else powers
-    return sum(flux_map(mesh, name, P) for name, P in powers.items())
+# Temperature limits [degC]: CPU die, VRM power stage, M.2 SSD (throttle)
+LIMITS = {"cpu": 95.0, "vrm": 125.0, "m2": 81.0}
 
 
-def total_power(mesh, q):
-    """Integrate a flux map over the board [W] (check: equals the input power)."""
-    return float(np.sum(q * mesh.cell_area() * 1e-6))
+def load_step(t):
+    """CPU load fraction: IDLE_FRACTION up to and including T_ON, then 1.
+    At T_ON the load takes its left (idle) value, so the step ending at T_ON
+    is still idle."""
+    return IDLE_FRACTION if t <= T_ON + 1e-12 else 1.0
 
 
-def load_step(t, t_on=1.0, idle=0.2):
-    """Q1 power profile, as a fraction of POWER: idle until t_on, then full load.
-    For Q2 (pump failure) the load is held constant at 1.0."""
-    return np.where(np.asarray(t) < t_on, idle, 1.0)
+def p_dyn(t):
+    """Prescribed compute-die load P_dyn(t)."""
+    return P_DYN_IDLE if t <= T_ON + 1e-12 else P_DYN_LOAD
+
+
+def ihs_weights(mesh):
+    """e_c: spreads 1 W uniformly over the IHS footprint (sums to 1), shape (n, n)."""
+    c = mesh.coverage(IHS)
+    return c / c.sum()
+
+
+def vrm_power(mesh):
+    """Watts of VRM heat in every cell (12 stages, each spread over its 5 x 6 mm pad)."""
+    P = np.zeros(mesh.shape)
+    for s in VRM_STAGES:
+        c = mesh.coverage(s)
+        P += P_STAGE * c / c.sum()
+    return P
 
 
 if __name__ == "__main__":
-    mesh = BoardMesh(dx=1.0)
-    print(f"{'part':5s}{'power':>9s}{'range':>14s}{'area':>12s}{'flux':>14s}{'mesh sum':>11s}{'limit':>9s}")
-    for name in COMPONENTS:
-        q = flux_map(mesh, name)
-        lo, hi = POWER_RANGE[name]
-        print(f"{name:5s}{POWER[name]:7.0f} W{lo:7.0f}-{hi:.0f} W"
-              f"{footprint_area(name) * 1e6:9.0f} mm2{POWER[name] / footprint_area(name) / 1e4:9.2f} W/cm2"
-              f"{total_power(mesh, q):9.2f} W{LIMITS[name]:7.0f} C")
+    mesh = BoardMesh(1.0)
+    print(f"CPU: P_dyn {P_DYN_IDLE:.0f} -> {P_DYN_LOAD:.0f} W at t = {T_ON} s, P_iod {P_IOD:.0f} W")
+    print(f"e_c sums to {ihs_weights(mesh).sum():.6f}; VRM {vrm_power(mesh).sum():.2f} W; M.2 {P_M2}")
+    print("Limits", LIMITS, "; coolant", U_COOLANT, "C")
