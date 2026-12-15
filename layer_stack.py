@@ -1,106 +1,76 @@
 """
-layer_stack.py -- Step 3: the layers between each component and the cold-plate base.
+layer_stack.py -- Step 3: the layers between each component and the copper base.
 
-How the stack enters the model:
-  * Cold-plate base (copper): the main 2D field on the whole board mesh.
-  * IHS (copper, 3.42 mm): a second 2D field on the CPU nodes only. It spreads
-    heat sideways before it reaches the base.
-  * Thin layers (die, solder, PTM7950, thermal pads) store little heat, so each
-    is an area resistance R'' = t/k [m^2 K/W] instead of its own field.
-  * IHS and base are coupled at each CPU node by a conductance G = 1/R'' through
-    the PTM7950 (plus half of each plate's thickness).
-  * VRM and M.2 heat goes straight into the base. Their temperature is read back
-    as T_component = T_base + q'' * R''_below.
-The coolant model (the team's channel design) adds the wetted-face sink to the base field.
+Thin layers are resistances; the IHS hands the CPU power to the base as a
+uniform flux. Every contact on the lower face adds the base half-thickness
+t_b/2k.
 """
 import numpy as np
 
-from board_map import BoardMesh
-from heat_sources import flux_map
+from board_map import IHS_SIDE
 
-# Material properties: k [W/(m K)], rho [kg/m^3], cp [J/(kg K)]
-MATERIALS = {
-    "copper":  (391.0, 8940.0, 385.0),   # C101; also used for the Ni-plated IHS
-    "silicon": (130.0, 2329.0, 700.0),
-    "indium":  (86.0, 7310.0, 233.0),
-    "ptm7950": (8.5, 2800.0, 1000.0),    # cp not published (assumed); layer is too thin to matter
-    "pad":     (12.0, 2800.0, 1000.0),   # 12 W/(m K) thermal pad; cp assumed
-}
+K_CU = 390.0            # W/(m K), copper
+RHOC_CU = 3.45e6        # J/(m^3 K)
+T_BASE = 3.0e-3         # m, base thickness t_b
+T_IHS = 3.42e-3         # m, IHS thickness t_i
+A_IHS = (IHS_SIDE * 1e-3) ** 2           # m^2
+A_CCD = 7.4e-3 * 11.26e-3                # m^2
+A_STAGE = 5e-3 * 6e-3                    # m^2, one VRM power stage
 
-BASE_THICKNESS = 4.0e-3   # m, nominal cold-plate base
-IHS_THICKNESS = 3.42e-3   # m, IHS top plate
+R_PASTE = 8e-6          # m^2 K/W, IHS -> base
+R_PAD = 1.7e-4          # m^2 K/W, VRM and M.2 pads
+R_DIE = 1.2e-5          # m^2 K/W, solder + silicon
 
-# Thin layers below each source: (name, material, thickness [m]) or (name, None, R'' [m^2 K/W])
-STACKS = {
-    "cpu": [("die (CCD on V-cache)", "silicon", 0.70e-3),   # thickness assumed
-            ("indium solder TIM", "indium", 0.20e-3)],      # thickness assumed
-    "cpu_to_base": [("PTM7950", "ptm7950", 0.04e-3)],       # between IHS and base
-    "vrm": [("thermal pad", "pad", 1.0e-3)],
-    "m2": [("riser + heatsink path (lumped)", None, 0.3e-4),  # estimate, 0.1-0.5 K cm^2/W
-           ("thermal pad", "pad", 1.0e-3)],
-}
+G12, G2C = 0.33, 0.50              # W/K, M.2 risers
+C_M2 = {"d1": 10.0, "d2": 30.0, "c": 5.0}   # J/K
 
+H_FIN = 6e4             # W/(m^2 K), fin field over the CPU (coolant side)
 
-def layer_R(layer):
-    """Area resistance of one layer [m^2 K/W]."""
-    _, mat, val = layer
-    return val if mat is None else val / MATERIALS[mat][0]
+# Same values under the names the stiffness notebook uses: (k, rho, c_p)
+RHO_CU = 8940.0
+MATERIALS = {"copper": (K_CU, RHO_CU, RHOC_CU / RHO_CU)}
+BASE_THICKNESS, IHS_THICKNESS = T_BASE, T_IHS
+
+HALF_BASE = T_BASE / (2 * K_CU)
+G_V = 1.0 / (R_PASTE + T_IHS / (2 * K_CU) + HALF_BASE)   # base <-> IHS, per unit area
+G_N = 1.0 / (R_PAD + HALF_BASE)                          # base <-> M.2 top drive
 
 
-def stack_R(name):
-    """Sum of the layer resistances of one stack [m^2 K/W]."""
-    return sum(layer_R(layer) for layer in STACKS[name])
+def h_eff(h):
+    """Coolant coefficient seen by the base mid-plane: h' = (1/h + t_b/2k)^-1."""
+    return 0.0 if h <= 0 else 1.0 / (1.0 / h + HALF_BASE)
 
 
-def plate_fields(mesh, thickness, mask=None):
-    """In-plane conductance k*t [W/K] and heat capacity rho*c*t [J/(m^2 K)] of a
-    copper plate. With a mask, the fields are zero outside it (used for the IHS)."""
-    k, rho, cp = MATERIALS["copper"]
-    kt = np.full(mesh.shape, k * thickness)
-    rhoct = np.full(mesh.shape, rho * cp * thickness)
-    if mask is not None:
-        kt[~mask] = 0.0
-        rhoct[~mask] = 0.0
-    return kt, rhoct
+def die_temperature(u_hot, p_ccd, p_iod):
+    """Die temperature from the hottest base cell under the IHS."""
+    u_ihs = u_hot + (p_ccd + p_iod) / A_IHS / G_V
+    return u_ihs + p_ccd * (R_DIE + T_IHS / (2 * K_CU)) / A_CCD
 
 
-def base_fields(mesh):
-    return plate_fields(mesh, BASE_THICKNESS)
+def ccd_power(u_hot, p_dyn, p_iod, p_leak, beta, u_ref, t_throttle, p_ppt):
+    """Compute-die power with leakage, throttle and PPT. The die temperature is linear in P_ccd,
+    u_die = a + b P_ccd, so leakage is solved by a scalar fixed-point iteration."""
+    a = die_temperature(u_hot, 0.0, p_iod)
+    b = die_temperature(u_hot, 1.0, p_iod) - a
+    P = p_dyn
+    for _ in range(100):
+        P_new = p_dyn + p_leak * np.exp(beta * (a + b * P - u_ref))
+        if abs(P_new - P) < 1e-10:
+            break
+        P = min(P_new, 1e4)
+    p_th = (t_throttle - a) / b
+    p_cap = p_ppt - p_iod
+    P_ccd = max(0.0, min(P, p_th, p_cap))
+    mode = "leakage" if P_ccd == P else ("throttle" if P_ccd == max(0.0, p_th) else "PPT")
+    return P_ccd, a + b * P_ccd, mode
 
 
-def ihs_fields(mesh):
-    return plate_fields(mesh, IHS_THICKNESS, mesh.mask("cpu"))
-
-
-def ihs_base_coupling(mesh):
-    """G [W/(m^2 K)] between the IHS and base fields, on CPU nodes (0 elsewhere).
-    Path: half the IHS, the PTM7950, half the base."""
-    k_cu = MATERIALS["copper"][0]
-    R = IHS_THICKNESS / (2 * k_cu) + stack_R("cpu_to_base") + BASE_THICKNESS / (2 * k_cu)
-    return np.where(mesh.mask("cpu"), 1.0 / R, 0.0)
-
-
-def component_temperature(name, T_field, mesh):
-    """Temperature of each component's hottest point from the solved fields.
-    cpu: T_field is the IHS field (die heat crosses the die and solder, then half the IHS).
-         This 1D estimate is a lower bound: the CCD is much smaller than the IHS.
-    vrm, m2: T_field is the base field."""
-    q = flux_map(mesh, name)
-    R = stack_R(name)
-    if name == "cpu":
-        R += IHS_THICKNESS / (2 * MATERIALS["copper"][0])
-    m = mesh.mask(name)
-    return float(np.max(T_field[m] + q[m] * R))
+def stage_temperature(u_cell, p_stage):
+    """VRM power-stage temperature from the base temperature under it."""
+    return u_cell + p_stage / A_STAGE * (R_PAD + HALF_BASE)
 
 
 if __name__ == "__main__":
-    mesh = BoardMesh(dx=1.0)
-    for name in ("cpu", "cpu_to_base", "vrm", "m2"):
-        print(f"{name}:")
-        for layer in STACKS[name]:
-            print(f"   {layer[0]:32s} R'' = {layer_R(layer) * 1e4:.3f} K cm^2/W")
-        print(f"   {'total':32s} R'' = {stack_R(name) * 1e4:.3f} K cm^2/W")
-    kt, rhoct = base_fields(mesh)
-    print(f"base: k*t = {kt[0, 0]:.3f} W/K, rho*c*t = {rhoct[0, 0]:.0f} J/(m^2 K)")
-    G = ihs_base_coupling(mesh)
-    print(f"IHS -> base coupling G = {G.max():.3e} W/(m^2 K) on {int((G > 0).sum())} CPU nodes")
+    print(f"g''_v = {G_V:.4g} W/m2K, g''_n = {G_N:.4g} W/m2K, h' (fin) = {h_eff(H_FIN):.4g} W/m2K")
+    print(f"Coolant conductance h' A_IHS = {h_eff(H_FIN) * A_IHS:.1f} W/K")
+    print(f"Base heat capacity under the IHS = {RHOC_CU * T_BASE * A_IHS:.1f} J/K")
